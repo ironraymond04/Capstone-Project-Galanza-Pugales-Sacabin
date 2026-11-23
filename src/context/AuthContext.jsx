@@ -7,6 +7,8 @@ export function AuthProvider({ children }) {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
   const [loading, setLoading] = useState(true);
+  // true once the very first session check (and profile fetch) has finished
+  const [initialized, setInitialized] = useState(false);
 
   const clearSessionState = useCallback(() => {
     sessionStorage.removeItem("chd-admin-active-tab");
@@ -52,10 +54,11 @@ export function AuthProvider({ children }) {
   }, [clearSessionState]);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data: { session } }) => {
+    supabase.auth.getSession().then(async ({ data: { session } }) => {
       setSession(session);
-      if (session) fetchProfile(session.user.id);
+      if (session) await fetchProfile(session.user.id);
       else setLoading(false);
+      setInitialized(true);
     });
 
     const { data: listener } = supabase.auth.onAuthStateChange((_event, session) => {
@@ -104,7 +107,7 @@ export function AuthProvider({ children }) {
   }
 
   return (
-    <AuthContext.Provider value={{ session, profile, loading, signOut }}>
+    <AuthContext.Provider value={{ session, profile, loading, initialized, signOut }}>
       {children}
     </AuthContext.Provider>
   );

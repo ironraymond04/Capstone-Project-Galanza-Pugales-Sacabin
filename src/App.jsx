@@ -1,3 +1,4 @@
+import { PublicRoute } from "./components/PublicRoute";
 import { BrowserRouter, Routes, Route, useLocation } from "react-router";
 import { useLayoutEffect } from "react";
 import { AuthProvider } from "./context/AuthContext";
@@ -29,10 +30,10 @@ export default function App() {
       <ScrollToTop />
       <AuthProvider>
         <Routes>
-          <Route path="/" element={<Home />} />
+          <Route path="/" element={<PublicRoute><Home /></PublicRoute>} />
           <Route path="/how-it-works" element={<HowItWorks />} />
-          <Route path="/login" element={<Login />} />
-          <Route path="/signup" element={<Signup />} />
+          <Route path="/login" element={<PublicRoute><Login /></PublicRoute>} />
+          <Route path="/signup" element={<PublicRoute><Signup /></PublicRoute>} />
           <Route path="/unauthorized" element={<Unauthorized />} />
 
           <Route
