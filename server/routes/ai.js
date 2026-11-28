@@ -37,7 +37,7 @@ router.post("/report", requireRole("admin"), async (req, res, next) => {
   }
 });
 
-router.post("/transfer-suggestion", requireRole("admin"), async (req, res, next) => {
+router.post("/transfer-suggestion", requireRole("admin", "staff"), async (req, res, next) => {
   try {
     const { concernText, transferReason, currentOffice } = req.body ?? {};
     if (!concernText) return res.status(400).json({ error: "concernText is required" });

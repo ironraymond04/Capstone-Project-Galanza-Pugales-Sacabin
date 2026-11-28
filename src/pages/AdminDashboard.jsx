@@ -10,6 +10,13 @@ import TicketThread from "../components/TicketThread";
 import TicketResponses from "../components/TicketResponses";
 import { otherPredictedOffices } from "../lib/offices";
 import { downloadReportPdf } from "../lib/reportPdf";
+import {
+  TRANSFER_REQUEST_MODULE,
+  TRANSFER_DECISION_MODULE,
+  TRANSFER_NOTIF_PREFIX,
+  buildDecisionDescription,
+  buildTransferRequests,
+} from "../lib/transferRequests";
 
 const NAV_ITEMS = [
   { id: "overview", label: "Dashboard", icon: "•" },
@@ -234,6 +241,7 @@ export default function AdminDashboard() {
               setReadTicketIds={setReadTicketIds}
               offices={offices}
               onTicketsUpdated={loadTickets}
+              onGoToTransfers={() => setActive("transfer")}
             />
           )}
         </div>
@@ -1973,104 +1981,304 @@ function Analytics({ tickets, offices, loading }) {
 /* ---------------- ticket transfer management tab ---------------- */
 
 function Transfers({ tickets, offices, loading, onUpdated }) {
-  // Only tickets that have NO office assigned (and are still active)
-  const transfers = tickets.filter(
-    (t) => t.assigned_office == null && t.status !== "resolved" && t.status !== "closed"
-  );
-
-  // Ticket currently being transferred (opens the "Transfer ticket" modal)
+  const { session } = useAuth();
+  const [tab, setTab] = useState("requests"); // "requests" | "unassigned"
+  const [requestLogs, setRequestLogs] = useState([]);
+  const [requestsLoading, setRequestsLoading] = useState(true);
+  const [busyId, setBusyId] = useState(null);
   const [transferTicket, setTransferTicket] = useState(null);
   const [selectedTransfer, setSelectedTransfer] = useState(null);
   const [actionError, setActionError] = useState("");
 
+  async function loadRequests() {
+    setRequestsLoading(true);
+    const { data, error } = await supabase
+      .from("logs")
+      .select("*, profiles(name)")
+      .in("module", [TRANSFER_REQUEST_MODULE, TRANSFER_DECISION_MODULE])
+      .order("created_at", { ascending: false });
+    if (error) console.error("loadRequests error:", error);
+    if (!error) setRequestLogs(data || []);
+    setRequestsLoading(false);
+  }
+
+  useEffect(() => {
+    loadRequests();
+  }, []);
+
+  const requests = buildTransferRequests(requestLogs);
+  const pendingCount = requests.filter((r) => !r.decision).length;
+
+  // Pending first, then decided; newest first inside each group
+  const sortedRequests = [...requests].sort((a, b) => {
+    if (!a.decision !== !b.decision) return a.decision ? 1 : -1;
+    return new Date(b.created_at) - new Date(a.created_at);
+  });
+  const requestsPg = usePagination(sortedRequests, ITEMS_PER_PAGE);
+
+  // Unassigned tab (unchanged behaviour)
+  const transfers = tickets.filter(
+    (t) => t.assigned_office == null && t.status !== "resolved" && t.status !== "closed"
+  );
+
   const handleResolve = async (ticketId) => {
     setActionError("");
-
     const { error } = await supabase
       .from("tickets")
       .update({ status: "resolved", resolved_at: new Date().toISOString() })
       .eq("ticket_id", ticketId);
-
     if (error) {
       console.error("Resolve failed:", error);
       setActionError(error.message || "Could not resolve this ticket.");
       return;
     }
-
     const { error: logError } = await supabase.from("logs").insert({
       ticket_id: ticketId,
       action: `Admin marked ${formatTicketCode(ticketId)} as resolved`,
       module: "Ticket Resolved",
     });
     if (logError) console.error("Log insert failed:", logError);
-
     onUpdated?.();
   };
+
+  // Yes = approve and transfer, No = decline
+  const handleDecision = async (req, approve) => {
+    setActionError("");
+    setBusyId(req.log_id);
+    const code = formatTicketCode(req.ticket_id);
+    const fromOffice = offices.find((o) => o.office_id === req.office_id);
+
+    if (approve) {
+      const { data, error } = await supabase
+        .from("tickets")
+        .update({
+          assigned_office: req.targetOfficeId,
+          transfer_reason: req.reason,
+          status: TRANSFER_STATUS,
+        })
+        .eq("ticket_id", req.ticket_id)
+        .select("ticket_id")
+        .maybeSingle();
+
+      if (error || !data) {
+        console.error("Approve transfer failed:", error || "No row updated (check RLS policies).");
+        setActionError(error?.message || "Transfer was not saved. Check your update permissions on tickets.");
+        setBusyId(null);
+        return;
+      }
+
+      const { error: transferLogError } = await supabase.from("logs").insert({
+        ticket_id: req.ticket_id,
+        office_id: req.targetOfficeId,
+        action: `Admin transferred ${code} from ${fromOffice?.office_name || "Unknown office"} to ${req.targetOfficeName}`,
+        description: `Reason: ${req.reason}`,
+        module: "Ticket Transferred",
+      });
+      if (transferLogError) console.error("Log insert failed:", transferLogError);
+    }
+
+    // Record the decision (office_id = requesting office, so that office's staff can see it)
+    const { error: decisionError } = await supabase.from("logs").insert({
+      user_id: session?.user?.id,
+      office_id: req.office_id,
+      ticket_id: req.ticket_id,
+      action: `Admin ${approve ? "approved" : "declined"} transfer request for ${code}`,
+      description: buildDecisionDescription(req.log_id, approve),
+      module: TRANSFER_DECISION_MODULE,
+    });
+    if (decisionError) {
+      console.error("Decision log failed:", decisionError);
+      setActionError("The decision could not be saved. Please try again.");
+      setBusyId(null);
+      if (approve) onUpdated?.();
+      return;
+    }
+
+    // Let the requesting staff member know
+    if (req.user_id) {
+      const { error: notifError } = await supabase.from("notifications").insert({
+        ticket_id: req.ticket_id,
+        user_id: req.user_id,
+        message: approve
+          ? `Your transfer request for ${code} to ${req.targetOfficeName} was approved.`
+          : `Your transfer request for ${code} to ${req.targetOfficeName} was declined.`,
+      });
+      if (notifError) console.error("Notify staff failed:", notifError);
+    }
+
+    setBusyId(null);
+    await loadRequests();
+    onUpdated?.();
+  };
+
+  const tabButton = (key, label, count) => (
+    <button
+      type="button"
+      onClick={() => setTab(key)}
+      aria-current={tab === key ? "page" : undefined}
+      style={{
+        padding: "9px 16px",
+        fontSize: 13,
+        fontWeight: tab === key ? 700 : 500,
+        border: "none",
+        borderBottom: tab === key ? "3px solid var(--maroon-500)" : "3px solid transparent",
+        background: "transparent",
+        color: "var(--ink)",
+        cursor: "pointer",
+      }}
+    >
+      {label} <span style={{ color: "var(--ink-soft)" }}>({count})</span>
+    </button>
+  );
 
   return (
     <>
       <PageHeader
         title="Ticket transfer management"
-        subtitle="Tickets with no assigned office. Assign them to an office or resolve them."
+        subtitle="Review transfer requests from staff, and handle tickets with no assigned office."
       />
+
+      <div style={{ display: "flex", gap: 4, borderBottom: "1px solid var(--line)", marginBottom: 16, flexWrap: "wrap" }}>
+        {tabButton("requests", "Transfer request", pendingCount)}
+        {tabButton("unassigned", "Unassigned tickets", transfers.length)}
+      </div>
 
       {actionError && (
         <p style={{ fontSize: 13, color: "var(--danger)", marginBottom: 14 }}>{actionError}</p>
       )}
 
-      <div className="card">
-        {loading ? (
-          <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>Loading...</p>
-        ) : transfers.length === 0 ? (
-          <p style={{ fontSize: 14, color: "var(--ink-soft)", margin: "8px 0" }}>
-            No unassigned tickets right now.
-          </p>
-        ) : (
-          transfers.map((t, i) => (
-            <div
-              key={t.ticket_id}
-              style={{ padding: "14px 0", borderBottom: i < transfers.length - 1 ? "1px solid var(--line)" : "none" }}
-            >
-              <div
-                role="button"
-                tabIndex={0}
-                onClick={() => setSelectedTransfer(t)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    setSelectedTransfer(t);
-                  }
-                }}
-                style={{ cursor: "pointer" }}
-              >
-                <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 6 }}>
-                  <strong style={{ fontFamily: "var(--font-mono)" }}>{formatTicketCode(t.ticket_id)}</strong>
-                  <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
-                    {t.escalation_level && <span className="badge badge-transferred">{t.escalation_level}</span>}
-                    <StatusBadge status={toDisplayStatus(t.status)} />
-                  </span>
-                </div>
-                <p style={{ fontSize: 14, margin: "4px 0 2px" }}>
-                  {t.concern_text.slice(0, 60)}{t.concern_text.length > 60 ? "..." : ""} - Unassigned
-                </p>
-                {t.transfer_reason && (
-                  <p style={{ fontSize: 12, color: "var(--ink-soft)", margin: 0 }}>Reason: {t.transfer_reason}</p>
-                )}
-              </div>
+      {tab === "requests" && (
+        <div className="card">
+          {requestsLoading || loading ? (
+            <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>Loading...</p>
+          ) : sortedRequests.length === 0 ? (
+            <p style={{ fontSize: 14, color: "var(--ink-soft)", margin: "8px 0" }}>No transfer requests yet.</p>
+          ) : (
+            <>
+              {requestsPg.pageItems.map((r, i) => {
+                const ticket = tickets.find((t) => t.ticket_id === r.ticket_id);
+                const fromOffice = offices.find((o) => o.office_id === r.office_id);
+                const busy = busyId === r.log_id;
+                return (
+                  <div
+                    key={r.log_id}
+                    style={{ padding: "14px 0", borderBottom: i < requestsPg.pageItems.length - 1 ? "1px solid var(--line)" : "none", opacity: r.decision ? 0.8 : 1 }}
+                  >
+                    <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 6 }}>
+                      <strong style={{ fontFamily: "var(--font-mono)" }}>{formatTicketCode(r.ticket_id)}</strong>
+                      <span style={{ fontSize: 12, color: "var(--ink-soft)" }}>{timeAgo(r.created_at)}</span>
+                    </div>
+                    {ticket && (
+                      <p style={{ fontSize: 14, margin: "4px 0 2px" }}>
+                        {ticket.concern_text.slice(0, 80)}{ticket.concern_text.length > 80 ? "..." : ""}
+                      </p>
+                    )}
+                    <p style={{ fontSize: 13, margin: "2px 0" }}>
+                      <strong>{fromOffice?.office_name || "Unknown office"}</strong> ⇄ <strong>{r.targetOfficeName}</strong>
+                      <span style={{ color: "var(--ink-soft)" }}> · requested by {r.requesterName}</span>
+                    </p>
+                    <p style={{ fontSize: 12, color: "var(--ink-soft)", margin: "2px 0 0" }}>Reason: {r.reason}</p>
 
-              <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                <button
-                  className="btn btn-primary"
-                  style={{ padding: "7px 14px", fontSize: 12 }}
-                  onClick={() => { setActionError(""); setTransferTicket(t); }}
+                    <div style={{ marginTop: 10, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      {r.decision ? (
+                        <span className={r.decision === "approved" ? "badge badge-resolved" : "badge badge-transferred"}>
+                          {r.decision === "approved" ? "Yes — transferred" : "No — declined"}
+                        </span>
+                      ) : (
+                        <>
+                          <span style={{ fontSize: 13, fontWeight: 600 }}>Confirm transfer?</span>
+                          <button
+                            className="btn btn-primary"
+                            style={{ padding: "7px 16px", fontSize: 12 }}
+                            onClick={() => handleDecision(r, true)}
+                            disabled={busy}
+                          >
+                            {busy ? "Saving..." : "Yes"}
+                          </button>
+                          <button
+                            className="btn btn-ghost"
+                            style={{ padding: "7px 16px", fontSize: 12 }}
+                            onClick={() => handleDecision(r, false)}
+                            disabled={busy}
+                          >
+                            No
+                          </button>
+                          {ticket && (
+                            <button
+                              className="btn btn-ghost"
+                              style={{ padding: "7px 14px", fontSize: 12 }}
+                              onClick={() => setSelectedTransfer(ticket)}
+                            >
+                              View ticket
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              <Pagination pg={requestsPg} noun="request" />
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === "unassigned" && (
+        <div className="card">
+          {loading ? (
+            <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>Loading...</p>
+          ) : transfers.length === 0 ? (
+            <p style={{ fontSize: 14, color: "var(--ink-soft)", margin: "8px 0" }}>
+              No unassigned tickets right now.
+            </p>
+          ) : (
+            transfers.map((t, i) => (
+              <div
+                key={t.ticket_id}
+                style={{ padding: "14px 0", borderBottom: i < transfers.length - 1 ? "1px solid var(--line)" : "none" }}
+              >
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setSelectedTransfer(t)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      setSelectedTransfer(t);
+                    }
+                  }}
+                  style={{ cursor: "pointer" }}
                 >
-                  ⇄ Transfer Ticket
-                </button>
+                  <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: 6 }}>
+                    <strong style={{ fontFamily: "var(--font-mono)" }}>{formatTicketCode(t.ticket_id)}</strong>
+                    <span style={{ display: "inline-flex", gap: 8, alignItems: "center" }}>
+                      {t.escalation_level && <span className="badge badge-transferred">{t.escalation_level}</span>}
+                      <StatusBadge status={toDisplayStatus(t.status)} />
+                    </span>
+                  </div>
+                  <p style={{ fontSize: 14, margin: "4px 0 2px" }}>
+                    {t.concern_text.slice(0, 60)}{t.concern_text.length > 60 ? "..." : ""} - Unassigned
+                  </p>
+                  {t.transfer_reason && (
+                    <p style={{ fontSize: 12, color: "var(--ink-soft)", margin: 0 }}>Reason: {t.transfer_reason}</p>
+                  )}
+                </div>
+
+                <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    className="btn btn-primary"
+                    style={{ padding: "7px 14px", fontSize: 12 }}
+                    onClick={() => { setActionError(""); setTransferTicket(t); }}
+                  >
+                    ⇄ Transfer Ticket
+                  </button>
+                </div>
               </div>
-            </div>
-          ))
-        )}
-      </div>
+            ))
+          )}
+        </div>
+      )}
 
       {transferTicket && (
         <TransferTicketModal
@@ -2088,7 +2296,7 @@ function Transfers({ tickets, offices, loading, onUpdated }) {
         <TicketStatusModal
           ticket={selectedTransfer}
           offices={offices}
-          onUpdated={onUpdated}
+          onUpdated={() => { onUpdated?.(); loadRequests(); }}
           onClose={() => setSelectedTransfer(null)}
         />
       )}
@@ -2096,7 +2304,7 @@ function Transfers({ tickets, offices, loading, onUpdated }) {
   );
 }
 
-function Notifications({ userId, tickets, ticketsLoading, notifications, notificationsLoading, onRead, readTicketStorageKey, readTicketIds, setReadTicketIds, offices, onTicketsUpdated }) {
+function Notifications({ userId, tickets, ticketsLoading, notifications, notificationsLoading, onRead, readTicketStorageKey, readTicketIds, setReadTicketIds, offices, onTicketsUpdated, onGoToTransfers }) {
   const [selectedTicket, setSelectedTicket] = useState(null);
   const [selectedIds, setSelectedIds] = useState(new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
@@ -2217,6 +2425,9 @@ function Notifications({ userId, tickets, ticketsLoading, notifications, notific
         clearStoredReadNotification(userId, feedItem.item.notif_id);
       }
       onRead?.();
+    }
+    if (String(feedItem.item.message || "").startsWith(TRANSFER_NOTIF_PREFIX)) {
+      onGoToTransfers?.();
     }
   };
 

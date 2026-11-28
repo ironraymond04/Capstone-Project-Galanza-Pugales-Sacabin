@@ -8,6 +8,15 @@ import "../styles/theme.css";
 import TicketThread from "../components/TicketThread";
 import TicketResponses from "../components/TicketResponses";
 import { otherPredictedOffices } from "../lib/offices";
+import { suggestTransferOffice } from "../lib/ai";
+import {
+  TRANSFER_REQUEST_MODULE,
+  TRANSFER_NOTIF_PREFIX,
+  TRANSFERABLE_STATUSES,
+  buildRequestDescription,
+  buildTransferRequests,
+  findOfficeByLabel,
+} from "../lib/transferRequests";
 
 const NAV_ITEMS = [
   { id: "overview", label: "Dashboard", icon: "•" },
@@ -20,7 +29,7 @@ const NAV_ITEMS = [
   { id: "notifications", label: "Notifications", icon: "•", code: "notif" },
 ];
 
-const ACTIVITY_TYPES = ["All Activities", "Ticket Assigned", "Ticket Updated", "Ticket Transferred", "Ticket Resolved", "ML Routing", "Staff Response"];
+const ACTIVITY_TYPES = ["All Activities", "Ticket Assigned", "Ticket Updated", "Ticket Transferred", "Ticket Resolved", "ML Routing", "Staff Response", "Transfer Request", "Transfer Decision"];
 
 /* ---------------- helpers ---------------- */
 
@@ -251,7 +260,16 @@ async function handleSwitchOffice(newOfficeId) {
           {active === "logs" && <ActivityLogs logs={logs} loading={logsLoading} onViewTicket={handleViewTicket} />}
           {active === "status" && <UpdateStatus queue={queue} loading={queueLoading} onUpdated={loadQueue} onLogged={loadLogs} />}
           {active === "routed" && (<RoutedTickets queue={queue} logs={logs} loading={queueLoading} staffUserId={session?.user?.id} officeId={officeId} onLogged={loadLogs}/>)}
-          {active === "assignment" && <AutoAssignment queue={queue} loading={queueLoading} onLogged={loadLogs} onUpdated={loadQueue} />}
+          {active === "assignment" && (
+  <AutoAssignment
+    queue={queue}
+    logs={logs}
+    loading={queueLoading || logsLoading}
+    staffUserId={session?.user?.id}
+    officeId={officeId}
+    onLogged={loadLogs}
+  />
+)}
           {active === "priority" && <PriorityView queue={queue} loading={queueLoading} />}
           {active === "notifications" && (
             <Notifications
@@ -1786,62 +1804,60 @@ function FeedbackModal({ ticket, draft, setDraft, onCancel, onDone, onSubmit, se
   );
 }
 
-function AutoAssignment({ queue, loading, onLogged, onUpdated }) {
-  const isMobile = useIsMobile();
+function AutoAssignment({ queue, logs, loading, staffUserId, officeId, onLogged }) {
   const [modalTicket, setModalTicket] = useState(null);
   const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
+  const [offices, setOffices] = useState([]);
 
-  // Search by ticket no. (accepts "TCK-0012", "tck0012", "0012" or "12")
+  useEffect(() => {
+    supabase
+      .from("offices")
+      .select("office_id, office_name")
+      .order("office_name")
+      .then(({ data, error }) => {
+        if (error) console.error("AutoAssignment load offices error:", error);
+        else setOffices(data || []);
+      });
+  }, []);
+
+  const requests = buildTransferRequests(logs);
+  // newest first, so find() returns the latest request for that ticket
+  const requestFor = (ticketId) =>
+    requests.find((r) => r.ticket_id === ticketId && r.office_id === officeId);
+
+  // Only Open, In Progress and Transferred tickets can be reassigned
+  const eligible = queue.filter((t) => TRANSFERABLE_STATUSES.includes(t.status));
+
   const query = search.trim().toLowerCase();
   const queryDigits = query.replace(/\D/g, "");
   const filtered = query
-    ? queue.filter((t) => {
+    ? eligible.filter((t) => {
         const code = formatTicketCode(t.ticket_id).toLowerCase();
-        return code.includes(query) || (queryDigits && String(t.ticket_id).includes(queryDigits));
+        return code.includes(query) || Boolean(queryDigits && String(t.ticket_id).includes(queryDigits));
       })
-    : queue;
+    : eligible;
 
-  // Pagination
-  const totalPages = Math.max(1, Math.ceil(filtered.length / TICKETS_PER_PAGE));
-  const currentPage = Math.min(page, totalPages);
-  const startIndex = (currentPage - 1) * TICKETS_PER_PAGE;
-  const pageTickets = filtered.slice(startIndex, startIndex + TICKETS_PER_PAGE);
+  const pg = usePagination(filtered, TICKETS_PER_PAGE);
 
-  // Show a small window of page numbers around the current page
-  const windowSize = isMobile ? 3 : 5;
-  let windowStart = Math.max(1, currentPage - Math.floor(windowSize / 2));
-  const windowEnd = Math.min(totalPages, windowStart + windowSize - 1);
-  windowStart = Math.max(1, windowEnd - windowSize + 1);
-  const pageNumbers = [];
-  for (let n = windowStart; n <= windowEnd; n++) pageNumbers.push(n);
-
-  const pageBtnStyle = (disabled, isActive) => ({
-    minWidth: 34,
-    padding: "6px 10px",
-    fontSize: 13,
-    borderRadius: 6,
-    border: "1.5px solid var(--line)",
-    background: isActive ? "var(--primary, #6b1d2c)" : "transparent",
-    color: isActive ? "#fff" : "inherit",
-    cursor: disabled ? "not-allowed" : "pointer",
-    opacity: disabled ? 0.5 : 1,
-  });
+  const requestLabel = (ticketId) => {
+    const r = requestFor(ticketId);
+    if (!r) return <span style={{ fontSize: 12, color: "var(--ink-soft)" }}>—</span>;
+    if (!r.decision) return <span className="badge badge-progress">Pending admin approval</span>;
+    return r.decision === "approved"
+      ? <span className="badge badge-resolved">Approved</span>
+      : <span className="badge badge-transferred">Declined</span>;
+  };
 
   return (
     <>
-      <PageHeader title="Assignment confidence" subtitle="This section shows the confidence level of each ticket assigned to offices." />
+      <PageHeader title="Auto Ticket Assignment" subtitle="Select a ticket to request a transfer to another office." />
 
-      {/* Search bar */}
       <div className="card" style={{ marginBottom: 20, padding: 16 }}>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           <input
             type="text"
             value={search}
-            onChange={(e) => {
-              setSearch(e.target.value);
-              setPage(1);
-            }}
+            onChange={(e) => { setSearch(e.target.value); pg.setPage(1); }}
             placeholder="Search by ticket no. (e.g. TCK-0012 or 12)"
             aria-label="Search tickets by ticket number"
             style={{ flex: 1, minWidth: 0, padding: "9px 12px", border: "1.5px solid var(--line)", borderRadius: 6, fontSize: 14, fontFamily: "inherit", background: "#fff", boxSizing: "border-box" }}
@@ -1849,10 +1865,7 @@ function AutoAssignment({ queue, loading, onLogged, onUpdated }) {
           {search && (
             <button
               type="button"
-              onClick={() => {
-                setSearch("");
-                setPage(1);
-              }}
+              onClick={() => { setSearch(""); pg.setPage(1); }}
               style={{ padding: "8px 14px", fontSize: 13, borderRadius: 6, border: "1.5px solid var(--line)", background: "transparent", cursor: "pointer", whiteSpace: "nowrap" }}
             >
               Clear
@@ -1864,23 +1877,25 @@ function AutoAssignment({ queue, loading, onLogged, onUpdated }) {
       <div className="card">
         {loading ? (
           <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>Loading...</p>
-        ) : queue.length === 0 ? (
-          <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>No tickets yet.</p>
+        ) : eligible.length === 0 ? (
+          <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>No open, in-progress or transferred tickets available.</p>
         ) : filtered.length === 0 ? (
           <p style={{ fontSize: 13, color: "var(--ink-soft)" }}>No tickets match "{search.trim()}".</p>
         ) : (
           <>
             <TableScroll>
               <table className="chd-table">
-                <thead><tr><th>Ticket</th><th>Concern</th><th>AI confidence</th></tr></thead>
+                <thead>
+                  <tr><th>Ticket</th><th>Concern</th><th>Status</th><th>AI confidence</th><th>Transfer request</th></tr>
+                </thead>
                 <tbody>
-                  {pageTickets.map((t) => (
+                  {pg.pageItems.map((t) => (
                     <tr
                       key={t.ticket_id}
                       onClick={() => setModalTicket(t)}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
                           setModalTicket(t);
                         }
                       }}
@@ -1890,75 +1905,251 @@ function AutoAssignment({ queue, loading, onLogged, onUpdated }) {
                     >
                       <td style={{ fontFamily: "var(--font-mono)" }}>{formatTicketCode(t.ticket_id)}</td>
                       <td>{t.concern_text.slice(0, 50)}{t.concern_text.length > 50 ? "..." : ""}</td>
+                      <td><StatusBadge status={toDisplayStatus(t.status)} /></td>
                       <td><ConfidenceMeter pct={t.classification_confidence} /></td>
+                      <td>{requestLabel(t.ticket_id)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </TableScroll>
-
-            {/* Pagination */}
-            <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 10, paddingTop: 14, marginTop: 6, borderTop: "1px solid var(--line)" }}>
-              <span style={{ fontSize: 13, color: "var(--ink-soft)" }}>
-                Showing {startIndex + 1}–{Math.min(startIndex + TICKETS_PER_PAGE, filtered.length)} of {filtered.length} ticket{filtered.length === 1 ? "" : "s"}
-              </span>
-              {totalPages > 1 && (
-                <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    onClick={() => setPage(currentPage - 1)}
-                    disabled={currentPage === 1}
-                    style={pageBtnStyle(currentPage === 1, false)}
-                  >
-                    Prev
-                  </button>
-                  {windowStart > 1 && (
-                    <>
-                      <button type="button" onClick={() => setPage(1)} style={pageBtnStyle(false, false)}>1</button>
-                      {windowStart > 2 && <span style={{ fontSize: 13, color: "var(--ink-soft)" }}>…</span>}
-                    </>
-                  )}
-                  {pageNumbers.map((n) => (
-                    <button
-                      key={n}
-                      type="button"
-                      onClick={() => setPage(n)}
-                      aria-current={n === currentPage ? "page" : undefined}
-                      style={pageBtnStyle(false, n === currentPage)}
-                    >
-                      {n}
-                    </button>
-                  ))}
-                  {windowEnd < totalPages && (
-                    <>
-                      {windowEnd < totalPages - 1 && <span style={{ fontSize: 13, color: "var(--ink-soft)" }}>…</span>}
-                      <button type="button" onClick={() => setPage(totalPages)} style={pageBtnStyle(false, false)}>{totalPages}</button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => setPage(currentPage + 1)}
-                    disabled={currentPage === totalPages}
-                    style={pageBtnStyle(currentPage === totalPages, false)}
-                  >
-                    Next
-                  </button>
-                </div>
-              )}
-            </div>
+            <Pagination pg={pg} noun="ticket" />
           </>
         )}
       </div>
+
       {modalTicket && (
-      <TicketDetailModal 
-      ticket={queue.find((t) => t.ticket_id === modalTicket.ticket_id) || modalTicket} 
-      onClose={() => setModalTicket(null)} 
-      allowRespond
-      onLogged={onLogged}
-      onUpdated={onUpdated}
-      />
-    )}
+        <TransferRequestModal
+          ticket={queue.find((t) => t.ticket_id === modalTicket.ticket_id) || modalTicket}
+          offices={offices}
+          request={requestFor(modalTicket.ticket_id)}
+          staffUserId={staffUserId}
+          officeId={officeId}
+          onClose={() => setModalTicket(null)}
+          onSent={onLogged}
+        />
+      )}
     </>
+  );
+}
+
+function TransferRequestModal({ ticket, offices, request, staffUserId, officeId, onClose, onSent }) {
+  const [step, setStep] = useState("details"); // "details" | "form"
+  const [reason, setReason] = useState("");
+  const [targetId, setTargetId] = useState("");
+  const [suggestion, setSuggestion] = useState(null);
+  const [suggesting, setSuggesting] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [error, setError] = useState("");
+
+  const currentOffice = offices.find((o) => o.office_id === ticket.assigned_office);
+  const targets = offices.filter((o) => o.office_id !== ticket.assigned_office);
+  const hasPending = request && !request.decision;
+
+  const rows = [
+    { label: "Ticket ID", value: formatTicketCode(ticket.ticket_id) },
+    { label: "Submitted by", value: ticket.profiles?.name || "Unknown" },
+    { label: "Current office", value: currentOffice?.office_name || ticket.offices?.office_name || "—" },
+    { label: "Priority", value: <PriorityDot level={toDisplayPriority(ticket.priority)} /> },
+    { label: "Status", value: <StatusBadge status={toDisplayStatus(ticket.status)} /> },
+    { label: "AI confidence", value: ticket.classification_confidence != null ? `${ticket.classification_confidence}%` : "Not yet classified" },
+    ...(otherPredictedOffices(ticket).length ? [{ label: "Also predicted", value: otherPredictedOffices(ticket).join(", ") }] : []),
+    { label: "Concern", value: ticket.concern_text },
+  ];
+
+  const handleSuggest = async () => {
+    setError("");
+    setSuggestion(null);
+    setSuggesting(true);
+    const result = await suggestTransferOffice({
+      concernText: ticket.concern_text,
+      transferReason: reason,
+      currentOffice: currentOffice?.office_name,
+    });
+    setSuggesting(false);
+
+    if (!result) {
+      setError("The AI couldn't suggest an office. Please pick one manually.");
+      return;
+    }
+    const match = findOfficeByLabel(result.office, targets);
+    if (!match) {
+      setError(`The AI suggested "${result.office}", but no matching office exists. Please pick one manually.`);
+      return;
+    }
+    setTargetId(String(match.office_id));
+    setSuggestion({ ...result, officeName: match.office_name });
+  };
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError("");
+    if (!reason.trim()) { setError("Please enter a transfer reason."); return; }
+    if (!targetId) { setError("Please select the office to transfer to."); return; }
+
+    const target = targets.find((o) => o.office_id === Number(targetId));
+    if (!target) { setError("Selected office is invalid."); return; }
+
+    setSubmitting(true);
+    const code = formatTicketCode(ticket.ticket_id);
+
+    // 1. Save the request (stored as an activity log)
+    const { error: logError } = await supabase.from("logs").insert({
+      user_id: staffUserId,
+      office_id: officeId,
+      ticket_id: ticket.ticket_id,
+      action: `Requested transfer of ${code} to ${target.office_name}`,
+      description: buildRequestDescription(target, reason.trim()),
+      module: TRANSFER_REQUEST_MODULE,
+    });
+    if (logError) {
+      console.error("transfer request log error:", logError);
+      setError("Your request could not be sent. Please try again.");
+      setSubmitting(false);
+      return;
+    }
+
+    // 2. Notify every admin
+    const { data: admins, error: adminError } = await supabase
+      .from("profiles")
+      .select("user_id")
+      .eq("role", "admin");
+    if (adminError) console.error("load admins error:", adminError);
+
+    if (admins?.length) {
+      const { error: notifError } = await supabase.from("notifications").insert(
+        admins.map((a) => ({
+          ticket_id: ticket.ticket_id,
+          user_id: a.user_id,
+          message: `${TRANSFER_NOTIF_PREFIX} ${code} from ${currentOffice?.office_name || "an office"} to ${target.office_name}. Reason: ${reason.trim()}`,
+        }))
+      );
+      if (notifError) console.error("notify admins error:", notifError);
+    }
+
+    setSubmitting(false);
+    setSent(true);
+    onSent?.();
+  };
+
+  const overlay = { position: "fixed", inset: 0, background: "rgba(0,0,0,0.45)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1000, padding: 16 };
+  const inputBase = { width: "100%", padding: "10px 12px", border: "1.5px solid var(--line)", borderRadius: 6, fontFamily: "inherit", fontSize: 14, boxSizing: "border-box" };
+
+  if (sent) {
+    return (
+      <div className="ticket-modal-overlay" onClick={onClose}>
+        <div className="ticket-detail-box" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+          <div className="ticket-detail-header">Transfer requested</div>
+          <div className="ticket-detail-body">
+            Your request was sent to the admin. The ticket stays in your queue until the admin confirms the transfer.
+          </div>
+          <div className="ticket-detail-actions">
+            <button type="button" className="btn btn-primary" onClick={onClose}>Close</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div role="dialog" aria-modal="true" onClick={onClose} style={overlay}>
+      <div onClick={(e) => e.stopPropagation()} className="card" style={{ width: "100%", maxWidth: 480, maxHeight: "calc(100vh - 32px)", overflowY: "auto", background: "#fff" }}>
+        <div style={{ fontFamily: "var(--font-mono)", fontSize: 13, color: "var(--ink-soft)", marginBottom: 10 }}>
+          {formatTicketCode(ticket.ticket_id)}
+        </div>
+
+        {step === "details" ? (
+          <>
+            {rows.map((r, i) => (
+              <div key={r.label} style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, padding: "10px 0", borderBottom: i < rows.length - 1 ? "1px solid var(--line)" : "none" }}>
+                <span style={{ fontSize: 13, color: "var(--ink-soft)", flexShrink: 0 }}>{r.label}</span>
+                <span style={{ fontSize: 14, textAlign: "right" }}>{r.value}</span>
+              </div>
+            ))}
+
+            {request && (
+              <p style={{ fontSize: 13, margin: "14px 0 0", color: "var(--ink-soft)" }}>
+                {request.decision === null && `A transfer request to ${request.targetOfficeName} is waiting for admin approval.`}
+                {request.decision === "approved" && `Your last request to ${request.targetOfficeName} was approved.`}
+                {request.decision === "declined" && `Your last request to ${request.targetOfficeName} was declined by the admin.`}
+              </p>
+            )}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 20 }}>
+              <button onClick={onClose} className="btn btn-ghost" style={{ padding: "8px 16px", fontSize: 13 }}>Close</button>
+              <button
+                className="btn btn-primary"
+                style={{ padding: "8px 16px", fontSize: 13 }}
+                disabled={hasPending}
+                onClick={() => setStep("form")}
+              >
+                ⇄ Request to Transfer
+              </button>
+            </div>
+          </>
+        ) : (
+          <form onSubmit={handleSubmit}>
+            <h3 style={{ margin: "0 0 4px", fontSize: 18 }}>Request to transfer</h3>
+            <p style={{ fontSize: 13, color: "var(--ink-soft)", margin: "0 0 14px" }}>
+              {ticket.concern_text.slice(0, 80)}{ticket.concern_text.length > 80 ? "..." : ""}
+              <br />
+              Currently: <strong>{currentOffice?.office_name || "—"}</strong>
+            </p>
+
+            <label style={{ fontSize: 13, fontWeight: 600, display: "block", marginBottom: 6 }} htmlFor="req-reason">Transfer reason</label>
+            <textarea
+              id="req-reason"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="e.g. This is a subject-specific grade concern, not a records issue."
+              rows={4}
+              style={{ ...inputBase, resize: "vertical", marginBottom: 14 }}
+              autoFocus
+            />
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
+              <label style={{ fontSize: 13, fontWeight: 600 }} htmlFor="req-office">Transfer to</label>
+              <button
+                type="button"
+                className="btn btn-ghost"
+                style={{ padding: "5px 12px", fontSize: 12 }}
+                onClick={handleSuggest}
+                disabled={suggesting || submitting}
+              >
+                {suggesting ? "Thinking..." : "✦ Suggest with AI"}
+              </button>
+            </div>
+            <select
+              id="req-office"
+              value={targetId}
+              onChange={(e) => { setTargetId(e.target.value); setSuggestion(null); }}
+              style={inputBase}
+            >
+              <option value="">Select an office…</option>
+              {targets.map((o) => (
+                <option key={o.office_id} value={o.office_id}>{o.office_name}</option>
+              ))}
+            </select>
+
+            {suggestion && (
+              <p style={{ fontSize: 12, color: "var(--ink-soft)", margin: "8px 0 0", lineHeight: 1.5 }}>
+                ✦ AI picked <strong>{suggestion.officeName}</strong> ({suggestion.confidence}% confident). {suggestion.reasoning}
+              </p>
+            )}
+
+            {error && <p role="alert" style={{ fontSize: 13, color: "var(--danger)", margin: "12px 0 0" }}>{error}</p>}
+
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 20 }}>
+              <button type="button" className="btn btn-ghost" onClick={() => setStep("details")} disabled={submitting}>Back</button>
+              <button type="submit" className="btn btn-primary" disabled={submitting || suggesting}>
+                {submitting ? "Sending..." : "Transfer ticket"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
   );
 }
 
