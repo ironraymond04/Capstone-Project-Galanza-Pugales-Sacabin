@@ -24,7 +24,7 @@ const NAV_ITEMS = [
   { id: "logs", label: "View Activity Logs", icon: "•" },
   { id: "status", label: "Update Ticket Status", icon: "•" },
   { id: "routed", label: "Receive Routed Ticket", icon: "•" },
-  { id: "assignment", label: "Auto Ticket Assignment", icon: "•" },
+  { id: "assignment", label: "Request Ticket Reassignment", icon: "•" },
   { id: "priority", label: "Ticket Priority View", icon: "•" },
   { id: "notifications", label: "Notifications", icon: "•", code: "notif" },
 ];
@@ -1850,7 +1850,7 @@ function AutoAssignment({ queue, logs, loading, staffUserId, officeId, onLogged 
 
   return (
     <>
-      <PageHeader title="Auto Ticket Assignment" subtitle="Select a ticket to request a transfer to another office." />
+      <PageHeader title="Request Ticket Reassignment" subtitle="Choose a ticket below to route it to another office." />
 
       <div className="card" style={{ marginBottom: 20, padding: 16 }}>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
